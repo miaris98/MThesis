@@ -52,6 +52,9 @@ def parse_args():
         p.add_argument(f"--{k}", type=int, default=v)
     for k in ("skip-train", "skip-infer", "no-sha256", "no-mlflow", "dry-run"):   # dry-run: CPU, tiny random batches, a few steps
         p.add_argument(f"--{k}", action="store_true")
+    # synthetic: the policy's own training loop on shape-matched random batches at the run's batch size, on --device (the GPU). For a
+    # box that has no copy of the training data. Step time and memory follow the shapes, not the content; data-loading wait is not measured.
+    p.add_argument("--synthetic", action="store_true")
     a = p.parse_args()
     if a.dry_run:
         a.device, a.batch_size, a.experiment_name, a.batch = "cpu", a.batch_size or 4, a.experiment_name + "_dryrun", a.batch[:1] or [2]
@@ -219,10 +222,10 @@ def wor_training(a, cfg, ck, dev, tmp, out_dir, tag):
     m_obj, grid, bs = int(cfg.get("object_tokens") or 0), tuple(int(x) for x in (ck.get("config") or {}).get("vision_grid", [4, 4])), int(a.batch_size or cfg["batch_size"])
     over = {"save_dir": os.path.join(tmp, "trainer"), "use_mlflow": 0, "kill_stale": 0, "auto_batch_size": 0, "device": dev.type, "resume_from": None,
             "train_eval_frames": 0, "batch_size": bs, "weights_path": need(a.frozen_backbone, "--frozen-backbone"),
-            "num_workers": a.num_workers if a.num_workers is not None else cfg.get("num_workers")}
+            "num_workers": 0 if a.synthetic else (a.num_workers if a.num_workers is not None else cfg.get("num_workers"))}   # in-memory batches need no workers
     if m_obj: over["object_detector"], over["object_pca_basis"] = wor_obj_files(a, ck, sd, tmp)
     syn = None
-    if a.dry_run:   # metadata-only fake caches, so main()'s checks see the run's layout; the batches are synthetic
+    if a.dry_run or a.synthetic:   # metadata-only fake caches, so main()'s checks see the run's layout; the batches are synthetic
         prefixes = [os.path.join(tmp, f"fake_cache{i}") for i in range(len((cfg.get("pooled_cache") or "x").split(",")))]
         for pre in prefixes:
             json.dump({"grid": list(grid)}, open(pre + ".json", "w"))
@@ -250,7 +253,9 @@ def wor_training(a, cfg, ck, dev, tmp, out_dir, tag):
     if syn is not None:   # match the waypoint count the head predicts
         b = syn[0]
         with torch.no_grad():
-            n_wp = tr.model.eval()(None, b["speed"][None], b["command"][None], b["route"][None], vision_features=b["vision_features"][None])["selected_waypoints"].shape[1]
+            md = next(tr.model.parameters()).device   # the synthetic sample is built on the CPU; the model may be on the GPU
+            n_wp = tr.model.eval()(None, b["speed"][None].to(md), b["command"][None].to(md), b["route"][None].to(md),
+                                   vision_features=b["vision_features"][None].to(md))["selected_waypoints"].shape[1]
         [s.update(target_waypoints=torch.randn(n_wp, 2)) for s in syn]
         tr.model.train()
     ds = tr.train_loader.dataset
@@ -373,7 +378,7 @@ def tfpp_training(a, cfg, ck, dev, tmp, out_dir, tag):
     tc.use_cached_maps(net)
     net.train()
     bs = int(a.batch_size or cfg.get("batch_size", 128))
-    if a.dry_run:   # synthetic samples in TfppCamFrames' format
+    if a.dry_run or a.synthetic:   # synthetic samples in TfppCamFrames' format
         ns, ch, hw = len(config.target_speeds), int(net.backbone.num_image_features), (config.img_vert_anchors, config.img_horz_anchors)
         ds = [{"map": torch.randn(ch, *hw), "augmented": False, "checkpoint": torch.randn(config.predict_checkpoint_len, 2), "target_point": torch.randn(2),
                "target_speed_twohot": torch.eye(ns)[i % ns], "target_speed_index": torch.tensor(i % ns), "speed": torch.tensor(5.0),
@@ -390,7 +395,7 @@ def tfpp_training(a, cfg, ck, dev, tmp, out_dir, tag):
         info = {"samples_per_epoch": len(train_paths) // bs * bs, "steps_per_epoch": len(train_paths) // bs, "frames_indexed": len(cache.c.index),
                 "subset_frames": len(idx)}
         ds = tt.TfppCamFrames([train_paths[j] for j in idx], ns.data_dir, cache, tc.labels_for(config), True, config.augment_percentage)
-    nw = 0 if a.dry_run else int(a.num_workers if a.num_workers is not None else cfg.get("num_workers", 6))
+    nw = 0 if (a.dry_run or a.synthetic) else int(a.num_workers if a.num_workers is not None else cfg.get("num_workers", 6))
     loader = torch.utils.data.DataLoader(ds, batch_size=bs, num_workers=nw, pin_memory=dev.type == "cuda", persistent_workers=nw > 0, drop_last=True,
                                          shuffle=False, **({"prefetch_factor": 4} if nw else {}))   # train_tfpp_cam.py's loader settings
     opt = torch.optim.AdamW([p for p in net.parameters() if p.requires_grad], lr=config.lr, amsgrad=True)   # and its optimizer / schedule
@@ -494,7 +499,9 @@ def main():
     torch.manual_seed(0)
     print(f"--> A88 profile {a.policy} ({kind}) on {dev}{' [DRY RUN]' if a.dry_run else ''}; output {out_dir}", flush=True)
     ck = torch.load(a.checkpoint, map_location="cpu", weights_only=False)
-    res = {"tag": tag, "policy": a.policy, "kind": kind, "dry_run": a.dry_run, "checkpoint": os.path.abspath(a.checkpoint),
+    res = {"tag": tag, "policy": a.policy, "kind": kind, "dry_run": a.dry_run, "synthetic": a.synthetic,
+           "train_data": "dry run (CPU, tiny random batches)" if a.dry_run else "synthetic (random, shape-matched, run batch size)" if a.synthetic else "policy data",
+           "checkpoint": os.path.abspath(a.checkpoint),
            "checkpoint_mb": os.path.getsize(a.checkpoint) / 1e6, "checkpoint_epoch": ck.get("epoch"), "run_config": cfg_path,
            "run_label": cfg.get("run_label") or os.path.basename(ck_dir), "data_dir": a.data_dir, "cache": a.cache, "torch": torch.__version__,
            "cuda": torch.version.cuda, "device": str(dev), "python": platform.python_version(), "cpu": platform.processor() or platform.machine(),
